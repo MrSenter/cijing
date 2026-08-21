@@ -6829,7 +6829,7 @@
     if(!word) return;
 
     if(quiz.active && quiz.awaitingAnswer){
-      if(idx === quiz.currentTargetIdx){
+      if(h.w === quiz.currentTargetW){
         quiz.score++;
         quiz.awaitingAnswer = false;
         hotspotEl.classList.add("correct");
@@ -6863,44 +6863,55 @@
   var quiz = {
     active: false,
     pool: [],
-    lastIdx: -1,
+    deck: [],
+    lastW: -1,
     roundIndex: 0,
     total: 20,
     score: 0,
     startTime: 0,
-    currentTargetIdx: -1,
+    currentTargetW: -1,
     awaitingAnswer: false
   };
 
+  // 出题单位是「词」不是「热区」：同一个词挂多个热区（如房屋外观的 porch×2）只出一次题，点任一热区都算对
   function buildQuizPool(ctx){
-    var pool = [];
-    ctx.hotspots.forEach(function(h, i){
-      if(h.panel === undefined && h.portal === undefined){ pool.push(i); } // 面板入口/传送门热区不参与出题
+    var seen = {}, pool = [];
+    ctx.hotspots.forEach(function(h){
+      if(h.panel !== undefined || h.portal !== undefined) return; // 面板入口/传送门热区不参与出题
+      if(ctx.words[h.w] === undefined) return;
+      if(seen[h.w]) return;
+      seen[h.w] = true;
+      pool.push(h.w);
     });
     return pool;
   }
 
-  function pickNextTargetIndex(){
-    var pool = quiz.pool;
-    if(pool.length === 0) return -1;
-    if(pool.length === 1) return pool[0];
-    // 未认识池优先（75%），两池都空不了就照顾复习；guard 防「单元素池 == lastIdx」死循环
-    var src = pool;
-    if(quiz.poolUnknown && quiz.poolUnknown.length &&
-       (!quiz.poolKnown || !quiz.poolKnown.length || Math.random() < 0.75)){
-      src = quiz.poolUnknown;
-    } else if(quiz.poolKnown && quiz.poolKnown.length){
-      src = quiz.poolKnown;
+  function shuffledCopy(arr){
+    var a = arr.slice();
+    for(var i = a.length - 1; i > 0; i--){
+      var j = Math.floor(Math.random() * (i + 1));
+      var t = a[i]; a[i] = a[j]; a[j] = t;
     }
-    var idx, guard = 0;
-    do{
-      idx = src[Math.floor(Math.random() * src.length)];
-      if(++guard > 20){
-        idx = pool[Math.floor(Math.random() * pool.length)];
-        break;
-      }
-    }while(idx === quiz.lastIdx && (src.length > 1 || pool.length > 1));
-    return idx;
+    return a;
+  }
+
+  // 洗牌发牌（不放回）：一副牌 = 场景全部词各一张，发完才洗新的一副。
+  // 2026-08-20 修：原来每题独立 Math.random 抽（有放回），20 题里平均只覆盖 ~13 个词、其余重复好几次。
+  // 副内顺序：未认识的词排前面（原「未认识优先」意图保留），组内各自打乱。
+  function refillQuizDeck(){
+    var deck = shuffledCopy(quiz.poolUnknown || []).concat(shuffledCopy(quiz.poolKnown || []));
+    // 接缝防重：新一副的第一张若正好是上一题，跟后面随便一张换位
+    if(deck.length > 1 && deck[0] === quiz.lastW){
+      var j = 1 + Math.floor(Math.random() * (deck.length - 1));
+      var t = deck[0]; deck[0] = deck[j]; deck[j] = t;
+    }
+    quiz.deck = deck;
+  }
+
+  function pickNextTargetWord(){
+    if(!quiz.pool.length) return -1;
+    if(!quiz.deck.length) refillQuizDeck();
+    return quiz.deck.shift();
   }
 
   function nextQuizRound(){
@@ -6910,12 +6921,12 @@
       return;
     }
     var ctx = exploreCtx();
-    var idx = pickNextTargetIndex();
-    quiz.currentTargetIdx = idx;
-    quiz.lastIdx = idx;
+    var wIdx = pickNextTargetWord();
+    if(wIdx === -1){ finishQuiz(); return; }
+    quiz.currentTargetW = wIdx;
+    quiz.lastW = wIdx;
     quiz.awaitingAnswer = true;
-    var h = ctx.hotspots[idx];
-    var w = ctx.words[h.w];
+    var w = ctx.words[wIdx];
     elQuizProgress.textContent = quiz.roundIndex + " / " + quiz.total;
     // 找词测验提示词：显学习语言词形，测用户是否掌握该词（去图上找对应物体）
     elQuizZh.textContent = wordTerm(w, learnLang);
@@ -6927,20 +6938,21 @@
     var pool = buildQuizPool(ctx);
     if(!pool.length) return;
     resetWordInfoBar(); // 测验中信息条不更新，开场先清掉上一个词，避免残留
-    // 未认识的词优先出题：池按「已认识」切两半，抽题时未认识池 75% 优先
+    // 未认识的词排在牌副前半段：池按「已认识」切两半，各自打乱后未认识的先发
     var known = [], unknown = [];
-    pool.forEach(function(i){
-      var w = ctx.words[ctx.hotspots[i].w];
-      (isKnown(ctx.key, w.terms.en) ? known : unknown).push(i);
+    pool.forEach(function(wIdx){
+      var w = ctx.words[wIdx];
+      (isKnown(ctx.key, w.terms.en) ? known : unknown).push(wIdx);
     });
     quiz.poolUnknown = unknown;
     quiz.poolKnown = known;
     quiz.active = true;
     quiz.pool = pool;
-    quiz.lastIdx = -1;
+    quiz.lastW = -1;
     quiz.roundIndex = 0;
     quiz.score = 0;
-    quiz.total = ctx.isPanel ? ctx.words.length : 20; // 面板测验题数 = 面板词数
+    quiz.total = pool.length; // 题数 = 该场景/面板的词数，一轮正好把词过一遍，不重复也不落下
+    refillQuizDeck();
     quiz.startTime = Date.now();
     quiz.awaitingAnswer = false;
     elQuizPanel.hidden = false;
@@ -6973,9 +6985,8 @@
   elQuizReplay.addEventListener("click", function(){
     if(!quiz.active) return;
     var ctx = exploreCtx();
-    var h = ctx.hotspots[quiz.currentTargetIdx];
-    if(!h) return;
-    var w = ctx.words[h.w];
+    var w = ctx.words[quiz.currentTargetW];
+    if(!w) return;
     speak(w, null);
   });
   elQuizRetry.addEventListener("click", function(){
