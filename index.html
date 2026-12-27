@@ -1695,7 +1695,11 @@
     .wib-zh{ font-size: 1.35rem; }
     .wib-empty{ font-size: 1rem; }
     .wib-note{ font-size: 1rem; line-height: 1.4; padding-top: 6px; }
-    .wib-replay{ width: 44px; height: 44px; font-size: 1.25rem; }
+    /* 喇叭钉在右上角：跟着文字排的话，词一长就被挤到单独一行，空出一大块 */
+    .wib-main{ position: relative; padding-right: 54px; box-sizing: border-box; column-gap: 12px; }
+    .wib-en{ line-height: 1.25; padding: 6px 0; flex: 0 1 auto; }
+    .wib-note{ flex: 0 0 calc(100% + 54px); margin-right: -54px; box-sizing: border-box; }
+    .wib-replay{ position: absolute; top: 0; right: 0; width: 44px; height: 44px; font-size: 1.25rem; }
     /* 下方有的是地方，例句整句显示不截断，译文另起一行 */
     .wib-sen{ display: block; overflow: visible; font-size: 1.1rem; line-height: 1.45; padding-top: 8px; }
     .wib-sen-zh{ display: block; margin: 4px 0 0; font-size: 1rem; }
