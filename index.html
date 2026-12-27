@@ -102,7 +102,8 @@
     .page.mode-explore #exploreImg{ max-height: calc(100cqh - 32px); max-width: calc(100cqw - 32px); }
     .page.mode-explore .explore-placeholder{ width: min(680px, 76vw); }
 
-    .page.mode-explore .word-info-bar{ grid-area: info; max-width: 100%; margin: 0; }
+    /* 跟上面的图片框同宽、左右对齐（--stage-w 由 JS 量，图随窗口缩放时跟着变）；窗口很矮图很窄时留个下限，免得例句挤成一条 */
+    .page.mode-explore .word-info-bar{ grid-area: info; justify-self: center; width: min(100%, max(var(--stage-w, 100%), 560px)); max-width: 100%; box-sizing: border-box; margin: 0; }
     .page.mode-explore footer{ grid-area: foot; margin: 6px 0 0; }
 
     /* 目录常驻展开：页面在「抽屉右缘 → 视口右缘」的剩余空间里重新居中。
@@ -817,7 +818,6 @@
     border-radius: 6px;
     box-shadow: 0 6px 16px var(--shadow), inset 0 0 0 1px rgba(255,255,255,0.35);
     padding: 15px 24px;
-    transform: rotate(-0.3deg);
   }
   .wib-empty{
     font-size: 0.86rem;
@@ -1621,6 +1621,7 @@
 
     /* 底部词栏常显：半透明窄条，在网格 info 行里就地占位（预留高度，不盖底部热区） */
     .page.mode-explore .word-info-bar{
+      width: 100%;
       min-height: 0;
       padding: 3px 12px;
       transform: none;
@@ -1650,6 +1651,99 @@
     .page.mode-explore .word-info-bar .wib-sen-zh{ display: inline; margin-left: 8px; }
   }
 
+
+  /* ============================================================
+     手机字号（2026-12-27 用户反馈：手机上字太小）
+     原来手机样式把字又缩了一档：图上标签 9px、例句 12px，而单词卡下方空着半屏。
+     只管手机（窄屏 / 横屏矮视口），桌面和 iPad 不受影响。放在最后，靠源序覆盖前面的缩小规则。
+     图上标签放大后会互相压，由 layoutLabels() 收起被压住的（.label-crowded），点物体照样放大显示。
+     ============================================================ */
+  .hotspot-label.label-crowded{ visibility: hidden; }
+  @media (max-width: 640px), (orientation: landscape) and (max-height: 500px){
+    .hotspot-label .en{ font-size: 0.8rem; }
+    .hotspot-label .zh{ font-size: 0.75rem; }
+    .hotspot-label{ padding: 2px 6px; line-height: 1.2; }
+    .hotspot.label-front .hotspot-label:not(.entry-hint) .en{ font-size: 1.2rem; }
+    .hotspot.label-front .hotspot-label:not(.entry-hint) .zh{ font-size: 1.1rem; }
+    .map-pin-label{ font-size: 0.75rem; }
+    .label-tab, .lang-capsule-btn{ font-size: 0.88rem; }
+    .label-tab{ padding: 8px 11px; }
+    .lang-capsule-btn{ padding: 9px 12px; }
+    .lang-swap-btn{ width: 34px; height: 34px; font-size: 1rem; }
+    .quiz-start{ font-size: 0.95rem; padding: 9px 16px; }
+    .quiz-zh{ font-size: 1.3rem; }
+    .entry-row-label{ font-size: 0.9rem; }
+    .entry-row .lang-select{ font-size: 1rem; }
+    .dialogue-pop .dlg-line{ font-size: 1.1rem; }
+    .dialogue-pop .dlg-ipa{ font-size: 0.88rem; }
+    .dialogue-pop .dlg-tr{ font-size: 0.95rem; }
+    .toc-toggle, .map-toggle{ font-size: 0.85rem; }
+    .toc-row{ font-size: 1rem; }
+    .toc-group-title, .toc-panel-row, .toc-placeholder{ font-size: 0.95rem; }
+    .toc-section-title, .toc-progress{ font-size: 0.82rem; }
+    .quiz-progress, .quiz-quit{ font-size: 0.85rem; }
+    .quiz-time, .quiz-result-actions button, .panel-back{ font-size: 0.95rem; }
+  }
+  @media (max-width: 640px){
+    footer{ font-size: 0.85rem; margin-top: 24px; }
+    .rotate-hint{ font-size: 0.95rem; width: calc(100vw - 24px); max-width: 420px; box-sizing: border-box; }
+    .rotate-hint .rh-close{ width: 36px; height: 36px; }
+    .word-info-bar{ padding: 12px 16px; }
+    .wib-content{ gap: 8px; }
+    .wib-en{ font-size: 1.6rem; }
+    .wib-ipa{ font-size: 1.05rem; }
+    .wib-zh{ font-size: 1.35rem; }
+    .wib-empty{ font-size: 1rem; }
+    .wib-note{ font-size: 1rem; line-height: 1.4; padding-top: 6px; }
+    .wib-replay{ width: 44px; height: 44px; font-size: 1.25rem; }
+    /* 下方有的是地方，例句整句显示不截断，译文另起一行 */
+    .wib-sen{ display: block; overflow: visible; font-size: 1.1rem; line-height: 1.45; padding-top: 8px; }
+    .wib-sen-zh{ display: block; margin: 4px 0 0; font-size: 1rem; }
+  }
+  /* 竖屏顶部只留一行：目录 | 词境 | 地图 | ☰。功能按钮跟横屏一样收进 ☰，
+     原来三排按钮加标题占掉 1/3 屏，比场景图还抢眼（2026-12-27 用户反馈） */
+  @media (max-width: 640px){
+    .page{ padding: 0 4px 32px; }
+    .masthead{ height: 60px; margin: 0; align-items: center; }
+    .banner{ padding: 0; background: none; border: none; box-shadow: none; transform: none; }
+    .banner h1{ font-size: 1.3rem; }
+    .banner .sub{ display: none; }
+    .toc-toggle, .map-toggle{ writing-mode: horizontal-tb; top: 8px; height: 44px; padding: 0 11px; font-size: 0.95rem; letter-spacing: 0.02em; }
+    .map-toggle{ right: 58px; border-right: 1px solid var(--tag-border); border-radius: 8px; box-shadow: 0 3px 8px var(--shadow); }
+    .imm-menu-btn{ display: flex; width: 44px; height: 44px; }
+    .control-row{
+      position: fixed; top: 60px; right: 8px; z-index: 65;
+      margin: 0; padding: 14px; width: min(92vw, 340px); box-sizing: border-box;
+      background: rgba(250,243,226,0.98); border: 1px solid var(--tag-border); border-radius: 12px; box-shadow: 0 10px 28px var(--shadow);
+      opacity: 0; visibility: hidden; transform: translateY(-8px);
+      transition: opacity 0.15s ease, transform 0.15s ease;
+    }
+    .imm-menu-open .control-row{ opacity: 1; visibility: visible; transform: none; }
+    .control-row .explore-controls{ flex-direction: column; align-items: stretch; gap: 10px; width: 100%; }
+    .control-row .label-toggle{ justify-content: center; }
+    .control-row .label-tab, .control-row .lang-capsule-btn, .control-row .quiz-start{ flex: 1 1 auto; min-height: 44px; }
+    .control-row .lang-swap-btn{ width: 44px; height: 44px; }
+    .stage{ padding: 4px; }
+    /* 测验题目放图片下方（盖住此时空着的单词卡），不挡图里的物体 */
+    .quiz-panel{ top: calc(100% + 24px); width: 100%; box-sizing: border-box; transform: translateX(-50%); }
+    .arrow-left{ left: 2px; }
+    .arrow-right{ right: 2px; }
+  }
+  @media (orientation: landscape) and (max-height: 500px){
+    .page.mode-explore .word-info-bar .wib-en{ font-size: 1.2rem; }
+    .page.mode-explore .word-info-bar .wib-ipa{ font-size: 0.9rem; }
+    .page.mode-explore .word-info-bar .wib-zh{ font-size: 1.1rem; }
+    .page.mode-explore .word-info-bar .wib-note,
+    .page.mode-explore .word-info-bar .wib-empty,
+    .page.mode-explore .word-info-bar .wib-sen,
+    .page.mode-explore .word-info-bar .wib-sen-zh{ font-size: 0.92rem; }
+    .page.mode-explore .word-info-bar .wib-replay{ width: 34px; height: 34px; font-size: 1.05rem; }
+    /* 列宽不许被长例句撑开（会横向溢出）；长注释、长例句折行，不截断 */
+    .page.mode-explore{ grid-template-columns: minmax(0, 1fr); }
+    .page.mode-explore .word-info-bar .wib-note{ flex: 1 1 0; min-width: 9em; white-space: normal; }
+    .page.mode-explore .word-info-bar .wib-sen{ white-space: normal; }
+  }
+
   @media (prefers-reduced-motion: reduce){
     *{ animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
   }
@@ -1663,7 +1757,7 @@
 <button class="imm-menu-btn" id="immMenuBtn" aria-haspopup="true" aria-expanded="false" aria-controls="exploreControls" aria-label="菜单">☰</button>
 <!-- 竖屏轻提示：仅窄屏竖屏显示，可关闭（关闭态存 localStorage） -->
 <div class="rotate-hint" id="rotateHint">
-  <span class="rh-text" id="rotateHintText">📱 点画面中的物体，单词显示在下方 · 想看标签可切「双显」</span>
+  <span class="rh-text" id="rotateHintText">📱 点画面中的物体，单词显示在下方 · 想看标签点 ☰ 切「双显」</span>
   <button class="rh-close" id="rotateHintClose" type="button" aria-label="关闭提示">✕</button>
 </div>
 <aside class="toc-drawer" id="tocDrawer" aria-hidden="true" aria-label="场景目录">
@@ -5287,7 +5381,7 @@
       quizResultTitle: "测验完成", quizRetry: "再来一轮", quizExit: "返回探索",
       capsuleNative: "母语", capsuleLearn: "学习",
       langSwapAria: "交换母语与学习语言",
-      rotateHint: "📱 点画面中的物体，单词显示在下方 · 想看标签可切「双显」",
+      rotateHint: "📱 点画面中的物体，单词显示在下方 · 想看标签点 ☰ 切「双显」",
       immMenuAria: "菜单",
       esComingSoon: "未开发",
       openPanelSuffix: "↗", goToPrefix: "去", goToSuffix: "🚪",
@@ -5313,7 +5407,7 @@
       quizResultTitle: "Quiz complete", quizRetry: "Play again", quizExit: "Back to explore",
       capsuleNative: "Native", capsuleLearn: "Learning",
       langSwapAria: "Swap native & learning language",
-      rotateHint: "Tap objects to see the word below · switch to “Both” for labels",
+      rotateHint: "Tap objects to see the word below · open ☰ and pick “Both” for labels",
       immMenuAria: "Menu",
       esComingSoon: "coming soon",
       openPanelSuffix: "↗", goToPrefix: "Go to", goToSuffix: "🚪",
@@ -5348,7 +5442,7 @@
       capsuleNative: "Nativo",
       capsuleLearn: "Aprendo",
       langSwapAria: "Intercambiar idioma nativo y de aprendizaje",
-      rotateHint: "Toca los objetos para ver la palabra abajo · cambia a “Ambos” para ver etiquetas",
+      rotateHint: "Toca los objetos para ver la palabra abajo · abre ☰ y elige “Ambos” para ver etiquetas",
       immMenuAria: "Menú",
       esComingSoon: "próximamente",
       openPanelSuffix: "↗",
@@ -6714,6 +6808,29 @@
         lb.style.transform = "none";
       }
     });
+    declutterLabels(labels);
+  }
+
+  // 手机上标签字号大、图小，全摆出来会叠成一团谁也看不清：被压住的先收起，点到物体时照样放大显示。
+  // 当前点中的最优先，其次是跟别人冲突少的，这样能留下的最多。桌面/iPad 不收。
+  var phoneMQ = window.matchMedia ? window.matchMedia("(max-width: 640px), (orientation: landscape) and (max-height: 500px)") : null;
+  function declutterLabels(labels){
+    var items = [];
+    labels.forEach(function(lb){
+      lb.classList.remove("label-crowded");
+      if(!phoneMQ || !phoneMQ.matches || lb.classList.contains("entry-hint") || lb.style.display === "none") return;
+      items.push({ lb: lb, r: lb.getBoundingClientRect(), front: lb.parentElement.classList.contains("label-front"), n: 0 });
+    });
+    if(!items.length) return;
+    function hit(a, b){ return a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1; }
+    items.forEach(function(a){ items.forEach(function(b){ if(a !== b && hit(a.r, b.r)) a.n++; }); });
+    items.sort(function(a, b){ return (b.front - a.front) || (a.n - b.n); });
+    // 场景标题、传送门的圆点和牌子本来就常驻，词标签让着它们
+    var kept = Array.prototype.map.call(elExploreStageInner.parentNode.querySelectorAll(".stage-banner, .hotspot-layer .map-pin-dot, .hotspot-layer .map-pin-label"), function(e){ return e.getBoundingClientRect(); });
+    items.forEach(function(it){
+      if(!it.front && kept.some(function(r){ return hit(it.r, r); })) it.lb.classList.add("label-crowded");
+      else kept.push(it.r);
+    });
   }
 
   var labelLayoutTimer = null;
@@ -6725,6 +6842,10 @@
   window.addEventListener("resize", scheduleLabelLayout);
   if(window.ResizeObserver){
     new ResizeObserver(scheduleLabelLayout).observe(elExploreStageInner);
+    var elStageFrame = document.getElementById("stage");
+    new ResizeObserver(function(){
+      if(elStageFrame.offsetWidth) elPage.style.setProperty("--stage-w", elStageFrame.offsetWidth + "px");
+    }).observe(elStageFrame, { box: "border-box" });
   }
 
   // ---------------------------------------------------------------
@@ -7221,6 +7342,8 @@
   // 引用提到模块作用域（applyChromeI18n 要用 elRotateHintText / elImmMenuBtn）
   // ---------------------------------------------------------------
   var elImmMenuBtn = document.getElementById("immMenuBtn");
+  // 开始找词后收起 ☰ 菜单，否则菜单正好盖住题目
+  elQuizStart.addEventListener("click", function(){ setImmMenu(false); });
   var elRotateHint = document.getElementById("rotateHint");
   var elRotateHintText = document.getElementById("rotateHintText");
   var elRotateHintClose = document.getElementById("rotateHintClose");
