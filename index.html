@@ -586,6 +586,8 @@
   .dialogue-hotspot:focus-visible .dialogue-marker{ border-color: var(--gold); box-shadow: 0 0 0 3px var(--glow-soft); }
   /* 测验中连同词热区一起收起（class 由 updateQuizButtonVisibility 挂在 #hotspotLayer 上） */
   .hotspot-layer.quiz-active .dialogue-hotspot{ display:none; }
+  /* 测验中门/面板本来就进不去，却仍按面积压在词热区上面吃掉点击（自动门 60%、候车亭 53% 点了没反应）——整块让开 */
+  .hotspot-layer.quiz-active .hotspot-entry{ display:none; }
 
   .dialogue-pop{
     position:absolute;
@@ -692,6 +694,29 @@
      那条合并选择器，否则 pointer-events:none 会在鼠标悬停瞬间生效，导致 hover 状态反复横跳。 */
   .hotspot.label-front{ z-index: 40; pointer-events: none; }
   .hotspot.label-front .hotspot-label:not(.entry-hint){ pointer-events: auto; }
+  /* 测验前刚点过的词还挂着 label-front（身子穿透），考到它时会点不中——测验中恢复可点、回到面积排位 */
+  .hotspot-layer.quiz-active .hotspot.label-front{ z-index: var(--hz, 1); pointer-events: auto; }
+
+  /* ---------- 多边形热区（h.poly，可选） ----------
+     矩形框圈不准的物体（被围布盖住的理发椅、货车压着的停车位）用轮廓代替矩形接点击。
+     外框 div 仍在：负责定位标签/键盘焦点/✓ 角标，但自身不接点击、不画框，全交给里面的 SVG 轮廓。 */
+  .hotspot.has-poly,
+  .hotspot.has-poly:hover,
+  .hotspot.has-poly:active,
+  .hotspot.has-poly:focus-visible,
+  .hotspot.has-poly.speaking,
+  .hotspot.has-poly.correct,
+  .hotspot.has-poly.wrong{ pointer-events:none; border-color:transparent; background:none; box-shadow:none; }
+  .hotspot-shape{ position:absolute; inset:-2px; width:calc(100% + 4px); height:calc(100% + 4px); overflow:visible; pointer-events:none; }
+  .hotspot-shape polygon{ pointer-events:all; cursor:pointer; fill:transparent; stroke:transparent; stroke-width:2; stroke-linejoin:round; vector-effect:non-scaling-stroke; transition: fill 0.15s ease, stroke 0.15s ease; }
+  .hotspot.has-poly:hover polygon,
+  .hotspot.has-poly:focus-visible polygon{ fill: rgba(234,178,89,0.16); stroke: var(--glow); }
+  .hotspot.has-poly.speaking polygon{ stroke: var(--glow); stroke-width:4; }
+  .hotspot.has-poly.correct polygon{ fill: rgba(76,140,74,0.28); stroke:#4c8c4a; }
+  .hotspot.has-poly.wrong polygon{ fill: rgba(168,86,46,0.22); stroke: var(--rust-dark); }
+  .hotspot.has-poly.label-front polygon{ pointer-events:none; }
+  .hotspot-layer.quiz-active .hotspot.has-poly{ pointer-events:none; }
+  .hotspot-layer.quiz-active .hotspot.has-poly polygon{ pointer-events:all; }
   .hotspot:hover .hotspot-label:not(.entry-hint),
   .hotspot:focus-within .hotspot-label:not(.entry-hint),
   .hotspot.label-front .hotspot-label:not(.entry-hint){ opacity: 1 !important; }
@@ -6102,6 +6127,33 @@
     return null;
   }
 
+  // 热区可选字段 poly：[[x,y],…]，图宽/图高百分比坐标，跟 x/y/wd/ht 同一坐标系；x/y/wd/ht 须是它的外接框。
+  // 有 poly 按真实轮廓面积排位、按轮廓接点击；没有的照旧走矩形。
+  function hotspotArea(h){
+    if(!h.poly) return Math.max(0, Number(h.wd) || 0) * Math.max(0, Number(h.ht) || 0);
+    var sum = 0;
+    for(var i = 0; i < h.poly.length; i++){
+      var a = h.poly[i], b = h.poly[(i + 1) % h.poly.length];
+      sum += a[0] * b[1] - b[0] * a[1];
+    }
+    return Math.abs(sum) / 2;
+  }
+
+  function buildPolyShape(h){
+    var NS = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("class", "hotspot-shape");
+    svg.setAttribute("viewBox", "0 0 100 100");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    var pg = document.createElementNS(NS, "polygon");
+    pg.setAttribute("points", h.poly.map(function(p){
+      return ((p[0] - h.x) / h.wd * 100).toFixed(2) + "," + ((p[1] - h.y) / h.ht * 100).toFixed(2);
+    }).join(" "));
+    svg.appendChild(pg);
+    return svg;
+  }
+
   function buildHotspots(ctx){
     elHotspotLayer.innerHTML = "";
     elPortalPinLayer.innerHTML = ""; // 传送门常驻徽章单独一层，见 buildHotspots 内 isPortal 分支
@@ -6112,7 +6164,7 @@
     // 原生 DOM click 只会落在"当前像素下最上层的元素"上，于是无需另写坐标命中测试，交给浏览器自己算。
     // 非重叠区域不受影响：那里从头到尾只有一个热区的框覆盖那个像素，z-index 高低无关痛痒——大框在空白处照样兜底可点。
     var areaOrder = ctx.hotspots.map(function(h, i){
-      return { i: i, area: Math.max(0, Number(h.wd) || 0) * Math.max(0, Number(h.ht) || 0) };
+      return { i: i, area: hotspotArea(h) };
     });
     areaOrder.sort(function(a, b){ return b.area - a.area; }); // 大→小：大框先分到低层级
     var hzRank = {};
@@ -6201,6 +6253,11 @@
         label.appendChild(enSpan);
         label.appendChild(zhSpan);
         hotspot.appendChild(label);
+      }
+
+      if(h.poly){
+        hotspot.classList.add("has-poly");
+        hotspot.insertBefore(buildPolyShape(h), hotspot.firstChild);
       }
 
       hotspot.addEventListener("click", function(){ handleHotspotClick(idx, hotspot); });
@@ -6829,7 +6886,7 @@
     if(!word) return;
 
     if(quiz.active && quiz.awaitingAnswer){
-      if(h.w === quiz.currentTargetW){
+      if(h.w === quiz.currentTargetW || isSameQuizObject(word, ctx.words[quiz.currentTargetW])){
         quiz.score++;
         quiz.awaitingAnswer = false;
         hotspotEl.classList.add("correct");
@@ -6884,6 +6941,19 @@
       pool.push(h.w);
     });
     return pool;
+  }
+
+  // 同物异名：同一张图里两个词指的就是同一个物体，测验考其中一个、点到另一个也算对。
+  // 只收「看图分不出该点哪个」的；部件与整体（车轮/轮毂盖、床/被子）不算，那正是要考的区别。
+  var QUIZ_SAME_OBJECT = [
+    ["metal detector", "security checkpoint"],
+    ["sauce bottle", "hot sauce bottle"],
+    ["touchscreen", "navigation"]
+  ];
+  function isSameQuizObject(a, b){
+    return QUIZ_SAME_OBJECT.some(function(g){
+      return g.indexOf(a.terms.en) >= 0 && g.indexOf(b.terms.en) >= 0;
+    });
   }
 
   function shuffledCopy(arr){
