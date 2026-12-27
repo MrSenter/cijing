@@ -6,9 +6,9 @@
 
 | 脚本 | 干什么 |
 |------|--------|
-| `生成发音.py` | 英文发音：mlx-audio + Kokoro-82M（声线 af_heart）→ `sounds/<slug>.m4a`。可增量（已存在跳过）。含 SineGen 补丁 + 语速梯子（缺一个会批量合成失败，别删） |
+| `生成发音.py` | 英文发音：mlx-audio + Kokoro-82M（声线 af_heart）→ `sounds/<slug>.m4a`。只补缺的词；每个词出多个候选，切掉词首多音，过 `发音质检.py` 判定才落盘。含 SineGen 补丁（别删，缺了会批量合成失败） |
 | `生成中文发音.py` | 中文发音：edge-tts（微软云端晓晓声线）→ `sounds/<slug>_zh.mp3`。⚠️ 见下 |
-| `发音质检.py` | whisper 对账机器验耳：`audit`（增量）/ `audit --all` / `repair`（三板斧修翻车词：语速网格 / 音素覆盖 / 载体短语切割） |
+| `发音质检.py` | 双模型听写 + 音素比对：`audit`（增量）/ `audit --all` / `check 词` / `repair`（语速网格 / 音素覆盖 / 载体短语切割）/ `ok 词`（人耳放行） |
 | `打包便携版.py` | 把 html + 图（JPEG 内联）+ 音频（base64 内联）打包成单文件 html，双击即用 |
 
 ## 用法
@@ -20,9 +20,10 @@
 # 中文（需 edge-tts，改脚本里的路径）
 python3 生成中文发音.py
 
-# 机器验耳（需 whisper.cpp）
+# 机器验耳（需 whisper.cpp、espeak-ng、ffmpeg，以及 HF 缓存里的 mlx-community/whisper-large-v3-turbo）
 <kokoro-venv>/bin/python 发音质检.py audit     # 抓可疑
 <kokoro-venv>/bin/python 发音质检.py repair    # 修翻车
+<kokoro-venv>/bin/python 发音质检.py ok "soy sauce"  # 人耳听过没问题，放行
 
 # 打包单文件便携版
 python3 打包便携版.py 输出.html
@@ -37,4 +38,5 @@ edge-tts 用微软 Edge 在线语音，**生成的 mp3 再分发有法律灰色*
 ## 已知坑
 
 - Kokoro 的 mlx-audio 对**超短词**偶发确定性坍缩（tip→"see ya bye" 之流，实测翻车率 ~7%）——所以单词级 TTS **必须机器验耳后再用**，`发音质检.py repair` 那套三板斧就是修这个的
-- whisper 判卷有同音/拼写偏好（brake↔break、seesaw↔"as he saw"），会误报——人耳抽测通道要保留
+- 质检比的是音素不是拼写，同音异拼（brake/break、lynx/links）不会误报。单个模型有盲区，所以 whisper medium 和 large-v3-turbo 都要听对才算通过，只对一个记「存疑」等人耳
+- 只差一个相近辅音的错读（n↔m 之类）两个模型都会脑补成对的，查不出来——人耳抽测通道要保留

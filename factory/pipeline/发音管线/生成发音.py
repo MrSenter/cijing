@@ -7,10 +7,10 @@
   <kokoro-venv>/bin/python 生成发音.py
 
 做的事：
-  1. 从同目录 词境.html 里正则提取所有 en:"..." 单词，去重
-  2. 用 mlx-audio + Kokoro-82M 合成 wav（用你自己的 Kokoro/mlx-audio venv）
-  3. afconvert 转成 m4a（aac 64kbps），删掉中间 wav
-  4. 输出到 sounds/<slug>.m4a，slug 规则须与 词境.html 里的 JS 版 slug() 完全一致
+  1. 从 词境.html / index.html 提取词条（规则在 发音质检.py 的 load_words），找出缺音频的词
+  2. 用 mlx-audio + Kokoro-82M 给每个词合成候选，词首多出来的元音自动切掉
+  3. 候选当场过 发音质检.py 的判定，通过才落盘 sounds/<slug>.m4a；没过就换语速/载体短语再来，
+     绝大多数词第一个候选就过。slug 规则须与 html 里的 JS 版 slugify() 完全一致
 
 已知坑：mlx-audio 0.4.4 的 Kokoro istftnet 解码器里 SineGen 有个确定性 bug——
 sine_waves（上采样路径，特定帧数会多出采样）和 uv（直接从 f0 算）长度不一致，
@@ -19,24 +19,17 @@ sine_waves（上采样路径，特定帧数会多出采样）和 uv（直接从 
 应对两层：
   1. _patch_mlx_audio_sinegen()：monkey-patch SineGen.__call__，把 sine_waves
      和 uv 裁到同长再合成，从根上修掉这个 bug（（同一套 SineGen 补丁思路））。
-  2. 补丁万一没生效（导入路径变了等），退一步用语速梯子重试
-     [0.9, 0.936, 0.864, 0.972]——帧数一变就绕开残余崩溃，每档只试一次。
-  四档全失败就记入失败清单，宁缺毋滥——不再回落 macOS say，避免把不同音色的
-  音频混进产出目录（历史上这样污染过 146 个文件）。html 侧有 Web Speech API
-  兜底朗读，缺几个 m4a 不致命。
+  2. 补丁万一没生效，某个语速崩了就自动换下一个候选，帧数一变就绕开。
+  全部候选都不过就不写文件，宁缺毋滥——不回落 macOS say，避免混进不同音色
+  （历史上这样污染过 146 个文件）。html 侧有 Web Speech API 兜底朗读。
 
 可重跑：已存在且 >0 字节的 m4a 直接跳过，增量补词直接再跑一遍即可。
-
-500 词左右全量跑大约 15-25 分钟，建议后台跑：
-  cd 词境目录
-  nohup <kokoro-venv>/bin/python 生成发音.py > /tmp/tts_log.txt 2>&1 &
-  tail -f /tmp/tts_log.txt
 """
 
+import importlib
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 # ---------------------------------------------------------------
@@ -44,13 +37,10 @@ from pathlib import Path
 # ---------------------------------------------------------------
 VOICE = "af_heart"
 LANG_CODE = "a"
-SPEED = 0.9
-SPEED_LADDER = [SPEED, SPEED * 1.04, SPEED * 0.96, SPEED * 1.08]  # 每档试一次
 MODEL_NAME = "mlx-community/Kokoro-82M-bf16"
 
 HERE = Path(__file__).resolve().parent
-HTML_PATH = HERE / "词境.html"
-SOUNDS_DIR = HERE / "sounds"
+sys.path.insert(0, str(HERE))
 
 
 def _patch_mlx_audio_sinegen():
@@ -95,22 +85,6 @@ def slugify(word):
     return s
 
 
-def extract_words(html_text):
-    """提取词条 en:"..."（后必跟 ipa: 字段——例句也是 en/zh 结构但无 ipa，特意不做读音，勿抓）"""
-    raw = re.findall(r'en:"((?:[^"\\]|\\.)*)",\s*ipa:', html_text)
-    # 处理 JS 转义（目前数据里没有用到，但做个兜底）
-    unescaped = [w.encode().decode("unicode_escape") if "\\" in w else w for w in raw]
-    seen_lower = set()
-    words = []
-    for w in unescaped:
-        key = w.lower()
-        if key in seen_lower:
-            continue
-        seen_lower.add(key)
-        words.append(w)
-    return words
-
-
 def wav_to_m4a(wav_path, out_path):
     result = subprocess.run(
         ["afconvert", "-f", "m4af", "-d", "aac", "-b", "64000", str(wav_path), str(out_path)],
@@ -144,93 +118,23 @@ def synth_kokoro(model, generate_audio, word, speed, out_path, tmp_dir):
         wav_path.unlink(missing_ok=True)
 
 
-def synth_one(model, generate_audio, word, out_path, tmp_dir):
-    """合成单词发音到 out_path（m4a）。按语速梯子逐档尝试（每档一次），
-    全部失败直接抛异常——不回落任何其他引擎，宁缺毋滥。"""
-    last_err = None
-    for speed in SPEED_LADDER:
-        try:
-            synth_kokoro(model, generate_audio, word, speed, out_path, tmp_dir)
-            return
-        except Exception as e:
-            last_err = e
-    raise RuntimeError(f"语速梯子 {SPEED_LADDER} 全部失败，最后一次错误：{last_err}")
-
-
 def main():
-    if not HTML_PATH.exists():
-        print(f"找不到 {HTML_PATH}")
-        sys.exit(1)
+    # 词表、判定、选优都在 发音质检.py；这里只负责「缺哪些词就补哪些」
+    qc = importlib.import_module("发音质检")
+    ipa = qc.load_words()
+    slugs = {}
+    for w in sorted(ipa):
+        slugs.setdefault(slugify(w), []).append(w)
+    for s, ws in slugs.items():
+        if len(ws) > 1:
+            print(f"警告：slug 冲突，共用一个音频：{ws} -> {s}")
 
-    html_text = HTML_PATH.read_text(encoding="utf-8")
-    words = extract_words(html_text)
-    print(f"提取到 {len(words)} 个去重单词（sanity check：应在 400-600 之间）")
-    if not (400 <= len(words) <= 600):
-        print("警告：数量不在预期区间，请检查提取正则是否匹配到全部 en: 字段")
-
-    SOUNDS_DIR.mkdir(exist_ok=True)
-
-    # 计算 slug，检查是否有 slug 碰撞（不同词撞到同一个 slug）
-    slug_map = {}
-    collisions = []
-    for w in words:
-        s = slugify(w)
-        if s in slug_map and slug_map[s] != w:
-            collisions.append((w, slug_map[s], s))
-        else:
-            slug_map[s] = w
-    if collisions:
-        print("警告：以下单词 slug 冲突（请人工检查数据）：")
-        for w1, w2, s in collisions:
-            print(f"  {w1!r} vs {w2!r} -> {s}")
-
-    todo = []
-    skipped = 0
-    for w in words:
-        s = slugify(w)
-        out_path = SOUNDS_DIR / f"{s}.m4a"
-        if out_path.exists() and out_path.stat().st_size > 0:
-            skipped += 1
-            continue
-        todo.append((w, s, out_path))
-
-    print(f"待生成 {len(todo)} 个，已存在跳过 {skipped} 个")
-
-    if not todo:
-        print("没有需要生成的词，结束。")
-        return
-
-    print("加载模型 ...")
-    from mlx_audio.tts.utils import load_model
-    from mlx_audio.tts.generate import generate_audio
-
-    _patch_mlx_audio_sinegen()
-    model = load_model(MODEL_NAME)
-    print("模型加载完成，开始合成")
-
-    ok_list = []
-    fail_list = []
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        for i, (word, s, out_path) in enumerate(todo, 1):
-            try:
-                synth_one(model, generate_audio, word, out_path, tmp_dir)
-                ok_list.append(word)
-            except Exception as e:
-                fail_list.append((word, str(e)))
-                print(f"  [失败] {word!r}: {e}")
-
-            if i % 20 == 0 or i == len(todo):
-                print(f"进度 {i}/{len(todo)}")
-
-    print("\n===== 完成 =====")
-    print(f"成功 {len(ok_list)} 个，失败 {len(fail_list)} 个，跳过（已存在）{skipped} 个")
-    if fail_list:
-        print("\n" + "=" * 60)
-        print(f"!!! 以下 {len(fail_list)} 个词语速梯子全部失败，未生成音频 !!!")
-        print("=" * 60)
-        for w, err in fail_list:
-            print(f"  - {w}: {err}")
+    qc.SOUNDS.mkdir(exist_ok=True)
+    todo = [ws[0] for ws in slugs.values()
+            if not (qc.path_of(ws[0]).exists() and qc.path_of(ws[0]).stat().st_size > 0)]
+    print(f"词库 {len(ipa)} 词，待生成 {len(todo)} 个")
+    fail = qc.make_best(todo, ipa, keep_doubtful=True)
+    print(f"完成：{len(todo) - len(fail)} 个过判定，{len(fail)} 个需要人耳/人工裁决 {fail or ''}")
 
 
 if __name__ == "__main__":

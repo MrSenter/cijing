@@ -1,112 +1,236 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-词境 · 单词发音质检与修复（whisper 机器验耳，抓 TTS 翻车词如 tip→"see ya bye"）
+词境 · 单词发音质检与修复（双模型听写 + 音素比对 + 词首波形，抓 TTS 翻车词如 tip→"see ya bye"）
 
 用法：
-  <kokoro-venv>/bin/python 发音质检.py audit        # 增量对账：只查台账里没有/文件变过的词（每波新词秒级）
-  <kokoro-venv>/bin/python 发音质检.py audit --all  # 全量对账：608+ 词全扫（约 15 分钟，大修用）
-  <kokoro-venv>/bin/python 发音质检.py repair       # 按报告修复：语速网格→拼写/音素变体→载体切割，验过才覆盖并记台账
+  <kokoro-venv>/bin/python 发音质检.py audit          # 增量：只查台账里没有/文件变过的词
+  <kokoro-venv>/bin/python 发音质检.py audit --all    # 全量（约 1000 词 9 分钟）
+  <kokoro-venv>/bin/python 发音质检.py check 词 [词…]  # 只查指定词，打印两个模型各听到什么
+  <kokoro-venv>/bin/python 发音质检.py repair [词…]    # 修报告里的「翻车」词；带词名则只修指定词
+  <kokoro-venv>/bin/python 发音质检.py ok 词 [词…]     # 人耳听过没问题，记台账，文件不变就不再报
 
-台账：发音质检台账.json（slug → 文件 mtime/size），验过且指纹没变的词跳过
+怎么判「念得对不对」：
+  1. whisper medium 和 large-v3-turbo 各听写一遍。两个都要：盲区互补，
+     坏的 soy sauce 只有 turbo 听得出，坏的 steak（mistake）只有 medium 听得出。
+  2. 比音素，不比拼写。听写文本过 espeak 转音素，跟词条自带的 IPA 算加权编辑距离，
+     所以 lynx/links、hay/hey 这种同音异拼直接算对，不需要同音词白名单。
+  3. 量波形抓「词首多音」：Kokoro 爱在 s/sh 开头的词前多念一个元音（snake→"uh-snake"），
+     whisper 常当没听见。擦音之前本该没有浊音，量到 ≥40ms 就把结论降一档。
+  4. 两个都对上 → 通过；都没对上 → 翻车；只对上一个 → 存疑（人耳听一下，没事就 ok）。
 
-背景与打法（全库大修实测 608 词、真翻车 44、修复 44/44）：
-  - Kokoro-82M 对部分超短词确定性坍缩（tip→"see ya bye"、pot→"part"、couch→"cow"），
-    换语速/大小写/标点救不了的，用【载体短语】让它在句子语境里正常发音，再按能量最大
-    间隙切出目标段（如 "tip? tip." 取后段、"listen! pot." 取后段）
-  - 个别词是 G2P 错误（cumin→"coming"），用 misaki 音素覆盖语法 [word](/音标/) 直接指定
-  - whisper 判卷有拼写偏好（brake 永远写成 break），ACCEPT 白名单收同音拼写
-  - 判卷模型 ~/.cache/whisper-cpp/ggml-medium.bin；报告写 发音质检报告.json（本目录）
+听力上限：单个相近辅音之差（deodorant 的 n 念成 m）两个模型都会自动脑补成对的，
+查不出来，人耳抽测不能省。
 
-新场景加词后的标准动作：跑 生成发音.py → 跑本脚本 audit → 有翻车就 repair → 仍失败的人工裁决。
+依赖：whisper-cli、espeak-ng、ffmpeg；模型 ~/.cache/whisper-cpp/ggml-medium.bin 和
+HF 缓存里的 mlx-community/whisper-large-v3-turbo。台账/报告写在本目录。
 """
-import sys, subprocess, tempfile, os, wave, struct, json, re, shutil
+import contextlib, glob, io, json, os, re, shutil, struct, subprocess, sys, tempfile, wave
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
-HERE = Path(__file__).parent
+HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import importlib
 mod = importlib.import_module('生成发音')
 
+# 生产目录里是 词境.html，成品仓里是根目录的 index.html
+HTML = next((p for p in (HERE / '词境.html', *(d / 'index.html' for d in HERE.parents[:3])) if p.exists()), None)
+SOUNDS = HTML.parent / 'sounds' if HTML else None
 MODEL_W = os.path.expanduser('~/.cache/whisper-cpp/ggml-medium.bin')
+TURBO = '~/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo/snapshots/*/'
 REPORT = HERE / '发音质检报告.json'
 LEDGER = HERE / '发音质检台账.json'
+JUDGE_V = 2        # 判法改了就 +1，旧台账自动作废重查
+MATCH = 0.5        # 音素距离 ≤ 它算听对了
+LEAD_MS = 40       # 词首多余浊音 ≥ 它算有杂音
+BATCH = 16
+
+# 已知 G2P 需音素覆盖 / 拼写变体的词（修复时优先用）
+TEXT_VARIANTS = {
+ "cumin": ["[cumin](/kjˈumɪn/)"], "peephole": ["peep-hole"],
+ "wall sconce": ["wall [sconce](/skˈɑns/)"],
+}
+CARRIERS = ["{w}? {w}.", "okay. {w}.", "one, {w}.", "listen! {w}.", "number one. {w}."]
+SPEEDS = [0.936, 0.9, 0.972, 0.864, 1.0, 0.85]
+
+# ---------------------------------------------------------------- 音素比对
+# 词条 IPA 和 espeak 的记法不同，先折叠到同一套；长符号必须排在前面
+FOLD = [('tʃ','C'),('dʒ','J'),('eɪ','E'),('aɪ','I'),('aʊ','W'),('ɔɪ','Y'),('oʊ','O'),('əʊ','O'),
+        ('ɜːɹ','əɹ'),('ɜɹ','əɹ'),('ɝ','əɹ'),('ɚ','əɹ'),('ɜː','əɹ'),('oːɹ','ɑɹ'),('oɹ','ɑɹ'),
+        ('ɔ','ɑ'),('ɒ','ɑ'),('a','ɑ'),('ɛ','e'),('ɐ','ə'),('ᵻ','ɪ'),('ɾ','t'),('ʔ','t')]
+CHEAP = {frozenset(p): c for p, c in {
+    'əɪ': .2, 'əe': .5, 'əɑ': .5, 'əʊ': .5, 'əʌ': .2, 'ʌɑ': .6, 'iɪ': .4, 'uʊ': .3, 'td': .5, 'eE': .5, 'eɪ': .6, 'eæ': .6,
+    'ɑO': .6, 'sz': .5}.items()}
+
+def fold(ipa):
+    s = re.sub(r"[ˈˌ/\s.\-‿()̩]", '', ipa).replace('r', 'ɹ').replace('g', 'ɡ')
+    for a, b in FOLD: s = s.replace(a, b)
+    s = s.replace('ː', '')
+    return re.sub(r'(.)\1+', r'\1', s)
+
+@lru_cache(None)
+def phones(text):
+    t = re.sub(r"[^\w' ]+", ' ', text).strip()
+    if not t: return ''
+    r = subprocess.run(['espeak-ng', '-q', '--ipa', '-v', 'en-us', '--', t], capture_output=True, text=True, check=True)
+    return fold(r.stdout)
+
+def dist(a, b):
+    prev = [float(j) for j in range(len(b) + 1)]
+    for i, x in enumerate(a, 1):
+        cur = [float(i)]
+        for j, y in enumerate(b, 1):
+            sub = 0 if x == y else CHEAP.get(frozenset((x, y)), 1)
+            cur.append(min(prev[j] + 1, cur[-1] + 1, prev[j - 1] + sub))
+        prev = cur
+    return prev[-1]
+
+def sound_dist(heard, word, ipas=()):
+    """听到的跟该念的差几个音素。标准答案=词条 IPA；词条没 IPA 才退回 espeak 读法。"""
+    h = phones(heard)
+    if not h: return 99.0
+    if re.sub(r'[^a-z0-9]', '', heard.lower()) == re.sub(r'[^a-z0-9]', '', word.lower()): return 0.0
+    return round(min(dist(h, r) for r in ([fold(i) for i in ipas if i] or [phones(word)])), 2)
+
+def verdict(dists, lead_ms=0):
+    miss = sum(d > MATCH for d in dists) + (lead_ms >= LEAD_MS)
+    return ('通过', '存疑', '翻车')[min(miss, 2)]
+
+def lead_noise(pcm, ipas):
+    """s/ʃ 开头的词，第一个擦音帧之前有多少毫秒响亮的浊音（正常应为 0）；其他词头不适用，返回 0"""
+    return lead_scan(pcm, ipas)[0]
+
+def lead_scan(pcm, ipas):
+    """→ (多余浊音毫秒数, 擦音起点秒数)"""
+    import numpy as np
+    if not ipas or not all(fold(i)[:1] in ('s', 'ʃ') for i in ipas) or len(pcm) < 1600: return 0, 0.0
+    hop, win = 160, 400
+    frames = np.lib.stride_tricks.sliding_window_view(pcm, win)[::hop] * np.hanning(win)
+    power = np.abs(np.fft.rfft(frames)) ** 2
+    freq = np.fft.rfftfreq(win, 1 / 16000)
+    db = lambda band: 10 * np.log10(power[:, band].sum(1) + 1e-9)
+    low, high, total = db((freq > 80) & (freq < 1000)), db(freq > 2500), db(freq >= 0)
+    peak = total.max()
+    fric = (high > low + 3) & (total > peak - 35)
+    if not fric.any(): return 0, 0.0
+    k = int(fric.argmax())
+    return int((low[:k] > peak - 15).sum()) * 10, k * hop / 16000
+
+# ---------------------------------------------------------------- 两只耳朵
+def hear_medium(paths):
+    """whisper-cli 一次吃一批，模型只加载一次"""
+    with tempfile.TemporaryDirectory() as td:
+        wavs = [f'{td}/{i}.wav' for i in range(len(paths))]
+        conv = lambda pw: subprocess.run(['afconvert','-f','WAVE','-d','LEI16@16000','-c','1',str(pw[0]),pw[1]], check=True, capture_output=True)
+        with ThreadPoolExecutor(8) as ex: list(ex.map(conv, zip(paths, wavs)))
+        subprocess.run(['whisper-cli','-m',MODEL_W,'-l','en','-np','-nt','-otxt',*wavs], check=True, capture_output=True)
+        return [' '.join(Path(w + '.txt').read_text(encoding='utf-8', errors='replace').split()) for w in wavs]
+
+def pcm(p):
+    import numpy as np
+    r = subprocess.run(['ffmpeg','-v','error','-i',str(p),'-f','s16le','-ac','1','-ar','16000','-'], capture_output=True, check=True)
+    return np.frombuffer(r.stdout, np.int16).astype(np.float32) / 32768
+
+class Turbo:
+    """large-v3-turbo 批量贪心解码。HF 上的 mlx 版不带分词器，词表从 ggml-medium 里读（文本 token 编号相同）"""
+    SOT, EOT = [50258, 50259, 50360, 50364], 50257   # <sot><en><transcribe><notimestamps>
+    def __init__(self):
+        import mlx.core as mx
+        from mlx.utils import tree_unflatten
+        from mlx_audio.stt.models.whisper import whisper, audio
+        self.mx, self.audio = mx, audio
+        with open(MODEL_W, 'rb') as f:
+            f.seek(48); n_mel, n_fft = struct.unpack('2i', f.read(8)); f.seek(4 * n_mel * n_fft, 1)
+            f.read(4); self.vocab = [f.read(struct.unpack('I', f.read(4))[0]) for _ in range(self.EOT)]
+        snap = next(iter(glob.glob(os.path.expanduser(TURBO))), None)
+        if not snap: sys.exit('缺模型：mlx-community/whisper-large-v3-turbo（HF 缓存里没有）')
+        cfg = json.loads(Path(snap, 'config.json').read_text()); cfg.pop('model_type', None)
+        self.m = whisper.Model(whisper.ModelDimensions(**cfg), mx.float16)
+        w = self.m.sanitize(mx.load(snap + 'weights.safetensors')); w.pop('alignment_heads', None)
+        self.m.update(tree_unflatten(list(w.items()))); mx.eval(self.m.parameters())
+
+    def hear(self, paths):
+        mx = self.mx
+        out = []
+        for i in range(0, len(paths), BATCH):
+            with ThreadPoolExecutor(8) as ex: xs = list(ex.map(pcm, paths[i:i + BATCH]))
+            mel = mx.stack([self.audio.log_mel_spectrogram(self.audio.pad_or_trim(mx.array(x)), n_mels=128) for x in xs])
+            feat = self.m.encoder(mel.astype(mx.float16))
+            cur, kv, toks, done = mx.array([self.SOT] * len(xs)), None, [[] for _ in xs], [False] * len(xs)
+            for _ in range(24):
+                logits, kv, _x = self.m.decoder(cur, feat, kv_cache=kv)
+                nxt = mx.argmax(logits[:, -1, :self.EOT + 1], axis=-1).tolist()
+                for k, t in enumerate(nxt):
+                    if t == self.EOT: done[k] = True
+                    elif not done[k]: toks[k].append(t)
+                if all(done): break
+                cur = mx.array([[self.EOT if d else t] for d, t in zip(done, nxt)])
+            out += [b''.join(self.vocab[t] for t in ts).decode('utf-8', 'replace').strip() for ts in toks]
+        return out
+
+_turbo = None
+def judge(paths, words, ipa):
+    """→ [{word, verdict, medium, turbo, dist}]，与输入同序"""
+    global _turbo
+    if not paths: return []
+    _turbo = _turbo or Turbo()
+    res = []
+    for p, w, a, b in zip(paths, words, hear_medium(paths), _turbo.hear(paths)):
+        ds = [sound_dist(a, w, ipa.get(w, ())), sound_dist(b, w, ipa.get(w, ()))]
+        lead = lead_noise(pcm(p), ipa.get(w, ()))
+        res.append({'word': w, 'verdict': verdict(ds, lead), 'medium': a, 'turbo': b, 'dist': ds, 'lead_ms': lead})
+    return res
+
+# ---------------------------------------------------------------- 词库 / 台账
+def load_words():
+    """词条 → 该词出现过的所有 IPA。抓到 0 个词直接报错：格式变了却报「可疑 0」是假绿灯"""
+    if not HTML: sys.exit('找不到 词境.html / index.html')
+    html = HTML.read_text(encoding='utf-8')
+    ipa = {}
+    for w, p in re.findall(r'terms:\s*\{\s*en:\s*"((?:[^"\\]|\\.)+)"[^}]*\}\s*,\s*reading:\s*\{\s*en:\s*"([^"]*)"', html):
+        ipa.setdefault(w, set()).add(p)
+    n = len(re.findall(r'terms:\s*\{\s*en:\s*"[^"]', html))
+    if not ipa: sys.exit(f'{HTML.name} 里一个词条都没抓到，词条格式变了，先修 load_words()')
+    if sum(1 for _ in re.finditer(r'terms:\s*\{\s*en:\s*"(?:[^"\\]|\\.)+"[^}]*\}\s*,\s*reading:', html)) != n:
+        print(f'[警告] 有词条没带 reading，未纳入质检（词条总数 {n}）')
+    return ipa
 
 def load_ledger():
     return json.loads(LEDGER.read_text(encoding='utf-8')) if LEDGER.exists() else {}
 
 def ledger_key(m4a):
     st = m4a.stat()
-    return {'mtime': int(st.st_mtime), 'size': st.st_size}
+    return {'mtime': int(st.st_mtime), 'size': st.st_size, 'v': JUDGE_V}
 
-def mark_verified(slug, m4a, ledger=None):
-    led = ledger if ledger is not None else load_ledger()
-    led[slug] = ledger_key(m4a)
+def mark_verified(words):
+    led = load_ledger()
+    for w in words: led[mod.slugify(w)] = ledger_key(path_of(w))
     LEDGER.write_text(json.dumps(led, ensure_ascii=False, indent=0), encoding='utf-8')
-    return led
 
-# 已知同音/近音可接受拼写（whisper 偏好），可随修复经验追加
-ACCEPT_EXTRA = {
- "brake": ["break"], "cane": ["kane","cain","caine"], "can opener": ["ken opener","kan opener"],
- "cumin": ["kumin","cuman"], "hook": ["hooke"], "lawn": ["lon"], "lawn mower": ["lawnmower"],
- "peephole": ["peep hole","pee hole"], "pot": ["pott","paht"], "flour": ["flower"],
- "grater": ["greater"], "faucet": ["fawcett"], "shutters": ["shudders"], "wok": ["walk"],
- "tow hitch": ["toe hitch"], "tumbler": ["tumblr"], "siding": ["sighting"], "hoodie": ["hootie"],
- "utility pole": ["utility poll"], "utility sink": ["utility sync"],
- "window screen": ["windows screen"], "window switch": ["windows switch"],
- "clothesline": ["closeline"], "clothespin": ["clospin"], "duct tape": ["duxtape"],
- "crisper drawer": ["crispr drawer"], "eye chart": ["ichart"], "high chair": ["hi chair"],
- "key fob": ["keefob"], "a/c": ["ac"], "stirrer": ["sterrer"], "mayo": ["mayer"],
-}
-# 已知 G2P 需音素覆盖 / 拼写变体的词（修复时优先用）
-TEXT_VARIANTS = {
- "cumin": ["[cumin](/kjˈumɪn/)"], "peephole": ["peep-hole"],
-}
-CARRIERS = ["{w}? {w}.", "okay. {w}.", "one, {w}.", "listen! {w}.", "number one. {w}."]
-SPEEDS = [0.936, 0.9, 0.972, 0.864, 1.0, 0.85]
+def path_of(word): return SOUNDS / f'{mod.slugify(word)}.m4a'
 
-def norm(s):
-    s = s.lower().strip(); s = re.sub(r"[^a-z0-9' -]", '', s)
-    return re.sub(r'\s+', ' ', s).strip()
-
-def hear(p):
-    tmpw = tempfile.mktemp(suffix='.wav')
-    subprocess.run(['afconvert','-f','WAVE','-d','LEI16@16000','-c','1',str(p),tmpw],check=True,capture_output=True)
-    r = subprocess.run(['whisper-cli','-m',MODEL_W,'-l','en','-np','-nt',tmpw],capture_output=True,text=True)
-    os.unlink(tmpw); return norm(r.stdout)
-
-def acceptable(heard, word):
-    a = heard.replace(' ','').replace('-','')
-    cands = [norm(word)] + [norm(x) for x in ACCEPT_EXTRA.get(norm(word), [])]
-    for c in cands:
-        b = c.replace(' ','').replace('-','')
-        if a == b or (b in a and len(a) <= len(b)+4):
-            return True
-    return False
-
-def all_words():
-    # 只取词条（en 后必跟 ipa 字段）；例句是 en/zh 无 ipa，排除
-    html = (HERE / '词境.html').read_text(encoding='utf-8')
-    return sorted(set(re.findall(r'en:"([^"]+)",\s*ipa:', html)))
+def show(r):
+    print(f"  [{r['verdict']}] {r['word']}: medium={r['medium']!r} turbo={r['turbo']!r} 距离={r['dist']}" + (f" 词首多音{r['lead_ms']}ms" if r.get('lead_ms') else ''), flush=True)
 
 def audit(full=False):
-    words = all_words(); bad = []; ledger = load_ledger(); checked = 0
-    for i, w in enumerate(words):
-        slug = mod.slugify(w)
-        m4a = HERE / 'sounds' / f'{slug}.m4a'
-        if not m4a.exists():
-            bad.append({'word': w, 'heard': '(缺文件)'}); continue
-        if not full and ledger.get(slug) == ledger_key(m4a):
-            continue  # 验过且指纹没变，跳过
-        checked += 1
-        h = hear(m4a)
-        if acceptable(h, w):
-            ledger = mark_verified(slug, m4a, ledger)
-        else:
-            bad.append({'word': w, 'heard': h})
-        if checked % 50 == 0: print(f'已查 {checked}，可疑 {len(bad)}', flush=True)
+    ipa = load_words(); led = load_ledger(); bad = []; todo = []
+    for w in sorted(ipa):
+        p = path_of(w)
+        if not p.exists(): bad.append({'word': w, 'verdict': '缺文件', 'medium': '', 'turbo': '', 'dist': []})
+        elif full or led.get(mod.slugify(w)) != ledger_key(p): todo.append(w)
+    for i in range(0, len(todo), 100):
+        part = todo[i:i + 100]
+        res = judge([path_of(w) for w in part], part, ipa)
+        mark_verified([r['word'] for r in res if r['verdict'] == '通过'])
+        bad += [r for r in res if r['verdict'] != '通过']
+        print(f'已查 {i + len(part)}/{len(todo)}，待处理 {len(bad)}', flush=True)
+    bad.sort(key=lambda r: (r['verdict'] == '存疑', -sum(r['dist'])))
     REPORT.write_text(json.dumps(bad, ensure_ascii=False, indent=1), encoding='utf-8')
-    print(f'对账完成：库 {len(words)} 词，实查 {checked}，可疑 {len(bad)} → {REPORT}')
+    for r in bad: show(r)
+    n = lambda v: sum(r['verdict'] == v for r in bad)
+    print(f"对账完成：库 {len(ipa)} 词，实查 {len(todo)}，翻车 {n('翻车')}，存疑 {n('存疑')}，缺文件 {n('缺文件')} → {REPORT.name}")
 
 def cut_last(cm, tmp):
     full = str(tmp/'f.wav')
@@ -127,43 +251,80 @@ def cut_last(cm, tmp):
     wo.writeframes(struct.pack(f'<{t1-t0}h', *data[t0:t1])); wo.close()
     cand = tmp/'cand.m4a'; mod.wav_to_m4a(Path(cutw), cand); return cand
 
-def repair():
+def candidates(word, synth):
+    """按好坏顺序列出候选：直读语速网格 → 拼写/音素变体 → 载体短语切后段"""
+    texts = TEXT_VARIANTS.get(word.lower(), []) + [word]
+    out = [(f'direct<{t}>@{v}', lambda d, t=t, v=v: synth(t, v, d)) for t in texts for v in SPEEDS]
+    return out + [(f'carrier<{c}>', lambda d, c=c: cut_last(synth(c.format(w=word), 0.9, d), d)) for c in CARRIERS]
+
+def trim_lead(m4a, ipas, tmp):
+    """词首多念了元音就从擦音起点切开，前面全扔；没有就原样返回"""
+    noise, start = lead_scan(pcm(m4a), ipas)
+    if not noise: return m4a
+    wav, out = tmp / 'trim.wav', tmp / 'trim.m4a'
+    subprocess.run(['ffmpeg','-v','error','-y','-i',str(m4a),'-af',f'atrim=start={start:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.008,adelay=60:all=1',
+                    '-ar','24000','-ac','1',str(wav)], check=True, capture_output=True)
+    mod.wav_to_m4a(wav, out); return out
+
+def make_best(words, ipa, keep_doubtful=False):
+    """给每个词合成并挑出过判定的发音，返回没成的词。
+    分轮做：每轮给还没过的词各出几个候选，攒一批一起判，过了就落盘退出——多数词第一轮就结束。
+    keep_doubtful：全程没有「通过」时落一个「存疑」的（新词用，不记台账，下次 audit 会再报）。"""
+    if not words: return []
     mod._patch_mlx_audio_sinegen()
     from mlx_audio.tts.utils import load_model
     from mlx_audio.tts.generate import generate_audio
-    model = load_model('prince-canuma/Kokoro-82M')
-    bad = json.loads(REPORT.read_text(encoding='utf-8'))
-    results = []
-    for item in bad:
-        word = item['word']
-        out = HERE / 'sounds' / f'{mod.slugify(word)}.m4a'
-        fixed = None
-        texts = [word] + TEXT_VARIANTS.get(norm(word), [])
-        for text in texts:
-            for speed in SPEEDS:
-                tmp = Path(tempfile.mkdtemp()); cand = tmp/'c.m4a'
-                try: mod.synth_kokoro(model, generate_audio, text, speed, cand, tmp)
-                except Exception: continue
-                if acceptable(hear(cand), word):
-                    shutil.copy(cand, out); fixed = f'direct<{text}>@{speed}'; break
-            if fixed: break
-        if not fixed:
-            for c in CARRIERS:
-                tmp = Path(tempfile.mkdtemp()); cm = tmp/'c.m4a'
-                try: mod.synth_kokoro(model, generate_audio, c.format(w=word), 0.9, cm, tmp)
-                except Exception: continue
-                cand = cut_last(cm, tmp)
-                if cand and acceptable(hear(cand), word):
-                    shutil.copy(cand, out); fixed = f'carrier<{c}>'; break
-        if fixed:
-            mark_verified(mod.slugify(word), out)
-        results.append({'word': word, 'result': fixed or 'FAIL'})
-        print(f"{word}: {fixed or 'FAIL(保留原文件，人工裁决)'}", flush=True)
-    ok = sum(1 for r in results if r['result'] != 'FAIL')
-    print(f'修复完成：{ok}/{len(results)}')
+    model = load_model(mod.MODEL_NAME)
+    def synth(text, speed, tmp):
+        out = tmp / 'c.m4a'
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.synth_kokoro(model, generate_audio, text, speed, out, tmp)
+        return out
+    with tempfile.TemporaryDirectory() as td:
+        queue = {w: candidates(w, synth) for w in words}; doubt = {}; pos = 0
+        for size in (1, 3, 4, 99):
+            made = []
+            for w, cs in queue.items():
+                for k, (name, make) in enumerate(cs[pos:pos + size]):
+                    tmp = Path(td, f'{mod.slugify(w)}-{pos + k}'); tmp.mkdir()
+                    try:
+                        cand = make(tmp)
+                        if cand: made.append((w, name, trim_lead(cand, ipa.get(w, ()), tmp)))
+                    except Exception: continue   # SineGen 残余崩溃等：换下一个候选
+            pos += size
+            for i in range(0, len(made), 100):
+                part = made[i:i + 100]
+                for (w, name, cand), r in zip(part, judge([c for *_, c in part], [w for w, *_ in part], ipa)):
+                    if w not in queue: continue
+                    if r['verdict'] == '通过':
+                        shutil.copy(cand, path_of(w)); mark_verified([w]); del queue[w]; print(f'{w}: {name}', flush=True)
+                    elif r['verdict'] == '存疑': doubt.setdefault(w, (name, cand))
+            if not queue: break
+        for w in queue:
+            if keep_doubtful and w in doubt:
+                shutil.copy(doubt[w][1], path_of(w)); print(f'{w}: 只有存疑版 {doubt[w][0]}，已落盘，请人耳听', flush=True)
+            else: print(f'{w}: FAIL(没有写入，人工裁决)', flush=True)
+        return list(queue)
+
+def repair(only=()):
+    ipa = load_words()
+    if not only:
+        if not REPORT.exists(): sys.exit('没有报告，先跑 audit')
+        only = [r['word'] for r in json.loads(REPORT.read_text(encoding='utf-8')) if r['verdict'] in ('翻车', '缺文件')]
+    fail = make_best(only, ipa)
+    print(f'修复完成：{len(only) - len(fail)}/{len(only)}')
+
+def main(argv):
+    cmd, args = (argv[0] if argv else 'audit'), argv[1:]
+    if cmd == 'audit': return audit(full='--all' in args)
+    if cmd not in ('check', 'repair', 'ok') or (cmd != 'repair' and not args): sys.exit(__doc__)
+    ipa = load_words()
+    bad = [w for w in args if w not in ipa or (cmd != 'repair' and not path_of(w).exists())]
+    if bad: sys.exit(f'词库里没有或缺音频：{bad}')
+    if cmd == 'repair': return repair(args)
+    if cmd == 'ok':
+        mark_verified(args); return print(f'已记台账：{args}')
+    for r in judge([path_of(w) for w in args], args, ipa): show(r)
 
 if __name__ == '__main__':
-    if len(sys.argv) > 1 and sys.argv[1] == 'repair':
-        repair()
-    else:
-        audit(full='--all' in sys.argv)
+    main(sys.argv[1:])
